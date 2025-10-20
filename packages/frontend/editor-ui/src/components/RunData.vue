@@ -18,8 +18,10 @@ import type {
 } from 'n8n-workflow';
 import { parseErrorMetadata, NodeConnectionTypes, NodeHelpers } from 'n8n-workflow';
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue';
+import LastSuccessfulExecutionSchema from '@/components/LastSuccessfulExecutionSchema.vue';
 
 import type { INodeUi, IRunDataDisplayMode, ITab, NodePanelType } from '@/Interface';
+import type { IExecutionResponse } from '@/features/execution/executions/executions.types';
 
 import {
 	CORE_NODES_CATEGORY,
@@ -33,7 +35,7 @@ import {
 	NDV_UI_OVERHAUL_EXPERIMENT,
 	NODE_TYPES_EXCLUDED_FROM_OUTPUT_NAME_APPEND,
 	RUN_DATA_DEFAULT_PAGE_SIZE,
-	TEST_PIN_DATA,
+	DUMMY_PIN_DATA,
 } from '@/constants';
 
 import BinaryDataDisplay from '@/components/BinaryDataDisplay.vue';
@@ -222,6 +224,7 @@ const outputIndex = ref(0);
 const binaryDataDisplayData = ref<IBinaryData | null>(null);
 const currentPage = ref(1);
 const pageSize = ref(10);
+const previousExecutionDataUsedInEditMode = ref<boolean>(false);
 
 const pinDataDiscoveryTooltipVisible = ref(false);
 const isControlledPinDataTooltip = ref(false);
@@ -922,7 +925,15 @@ function enterEditMode({ origin }: EnterEditModeArgs) {
 		? inputData.length
 		: Object.keys(inputData ?? {}).length;
 
-	const data = inputDataLength > 0 ? inputData : TEST_PIN_DATA;
+	const lastSuccessfulExecutionItems = getOutputtedNodeItems(
+		workflowsStore.lastSuccessfulExecution,
+		node.value,
+	);
+	previousExecutionDataUsedInEditMode.value = Boolean(lastSuccessfulExecutionItems.length);
+	const mockData = lastSuccessfulExecutionItems.length
+		? executionDataToJson(lastSuccessfulExecutionItems)
+		: DUMMY_PIN_DATA;
+	const data = inputDataLength > 0 ? inputData : mockData;
 
 	ndvStore.setOutputPanelEditModeEnabled(true);
 	ndvStore.setOutputPanelEditModeValue(JSON.stringify(data, null, 2));
@@ -936,6 +947,24 @@ function enterEditMode({ origin }: EnterEditModeArgs) {
 		view: !hasNodeRun.value && !pinnedData.hasData.value ? 'undefined' : props.displayMode,
 		is_data_pinned: pinnedData.hasData.value,
 	});
+}
+
+function getOutputtedNodeItems(
+	execution?: IExecutionResponse | null,
+	node?: INodeUi | null,
+	runIndex = 0,
+	outputIndex = 0,
+	connectionType = 'main',
+): INodeExecutionData[] {
+	if (!node) {
+		return [];
+	}
+
+	return (
+		execution?.data?.resultData.runData?.[node?.name]?.[runIndex]?.data?.[connectionType]?.[
+			outputIndex
+		] ?? []
+	);
 }
 
 function onClickCancelEdit() {
@@ -1677,6 +1706,9 @@ defineExpose({ enterEditMode });
 			</div>
 
 			<div v-else-if="editMode.enabled" :class="$style.editMode">
+				<N8nText v-if="previousExecutionDataUsedInEditMode" class="mb-2xs" size="small">{{
+					i18n.baseText('runData.pinData.insertedExecutionData')
+				}}</N8nText>
 				<div :class="[$style.editModeBody, 'ignore-key-press-canvas']">
 					<JsonEditor
 						:model-value="editMode.value"

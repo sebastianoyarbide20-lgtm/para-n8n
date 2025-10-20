@@ -34,7 +34,7 @@ const emit = defineEmits<{
 			<NodeIcon
 				v-if="nodeType"
 				class="icon"
-				:class="{ ['icon-trigger']: isTrigger }"
+				:class="{ 'icon-trigger': isTrigger }"
 				:node-type="nodeType"
 				:size="12"
 			/>
