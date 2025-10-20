@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { CHAT_STORE } from './constants';
-import { computed, ref } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { v4 as uuidv4 } from 'uuid';
 import {
 	fetchChatModelsApi,
@@ -13,16 +13,26 @@ import {
 	deleteConversationApi,
 } from './chat.api';
 import { useRootStore } from '@n8n/stores/useRootStore';
-import type {
-	ChatHubConversationModel,
-	ChatHubSendMessageRequest,
-	ChatModelsResponse,
-	ChatHubSessionDto,
-	ChatMessageId,
-	ChatSessionId,
-	ChatHubMessageDto,
+import {
+	type ChatHubConversationModel,
+	type ChatModelsResponse,
+	type ChatHubSessionDto,
+	type ChatMessageId,
+	type ChatSessionId,
+	type ChatHubMessageDto,
 } from '@n8n/api-types';
-import type { StructuredChunk, CredentialsMap, ChatMessage, ChatConversation } from './chat.types';
+import type {
+	StructuredChunk,
+	CredentialsMap,
+	ChatMessage,
+	ChatConversation,
+	ChatMessageGenerationError,
+} from './chat.types';
+import {
+	createCredentials,
+	createModelOrCredentialsMissingError,
+	mergeErrorIntoChain,
+} from './chat.utils';
 
 export const useChatStore = defineStore(CHAT_STORE, () => {
 	const rootStore = useRootStore();
@@ -30,6 +40,7 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 	const loadingModels = ref(false);
 	const streamingMessageId = ref<string>();
 	const sessions = ref<ChatHubSessionDto[]>([]);
+	const lastError = shallowRef<ChatMessageGenerationError | null>(null);
 
 	const isResponding = computed(() => streamingMessageId.value !== undefined);
 
@@ -42,7 +53,11 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		const conversation = getConversation(sessionId);
 		if (!conversation) return [];
 
-		return conversation.activeMessageChain.map((id) => conversation.messages[id]).filter(Boolean);
+		const messagesFromChain = conversation.activeMessageChain
+			.map((id) => conversation.messages[id])
+			.filter(Boolean);
+
+		return mergeErrorIntoChain(sessionId, messagesFromChain, lastError.value);
 	};
 
 	function ensureConversation(sessionId: ChatSessionId): ChatConversation {
@@ -133,7 +148,7 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 			const b = messagesGraph[second];
 
 			// TODO: Disabled for now, messages retried don't get this at the FE before reload
-			// TOOD: Do we even need runIndex at all?
+			// TODO: Do we even need runIndex at all?
 			// if (a.runIndex !== b.runIndex) {
 			// 	return a.runIndex - b.runIndex;
 			// }
@@ -214,7 +229,7 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 
 		const messages = linkMessages(Object.values(conversation.messages));
 
-		// TOOD: Do we need 'state' column at all?
+		// TODO: Do we need 'state' column at all?
 		const latestMessage = Object.values(messages)
 			.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
 			.pop();
@@ -227,12 +242,14 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 
 	function onBeginMessage(
 		sessionId: string,
+		model: ChatHubConversationModel,
 		messageId: string,
 		replyToMessageId: string,
 		retryOfMessageId: string | null,
 		_nodeId: string,
 		_runIndex?: number,
 	) {
+		lastError.value = null;
 		streamingMessageId.value = messageId;
 
 		addMessage(sessionId, {
@@ -241,8 +258,8 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 			type: 'ai',
 			name: 'AI',
 			content: '',
-			provider: null,
-			model: null,
+			provider: model.provider,
+			model: model.model,
 			workflowId: null,
 			executionId: null,
 			state: 'active',
@@ -268,40 +285,68 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		appendMessage(sessionId, messageId, chunk);
 	}
 
-	// eslint-disable-next-line @typescript-eslint/no-unused-vars
-	function onEndMessage(_messageId: string, _nodeId: string, _runIndex?: number) {
+	function onEndMessage(
+		sessionId: ChatSessionId,
+		model: ChatHubConversationModel,
+		promptId: ChatMessageId,
+		replyId: ChatMessageId,
+		_nodeId: string,
+		_runIndex?: number,
+		error?: Error,
+	) {
+		if (error) {
+			lastError.value = {
+				sessionId,
+				model,
+				promptId,
+				replyId,
+				error,
+			};
+		}
 		streamingMessageId.value = undefined;
 	}
 
 	function onStreamMessage(
 		sessionId: string,
+		model: ChatHubConversationModel,
 		message: StructuredChunk,
 		messageId: string,
 		replyToMessageId: string,
 		retryOfMessageId: string | null,
+		onBegin: () => void,
 	) {
 		const nodeId = message.metadata?.nodeId || 'unknown';
 		const runIndex = message.metadata?.runIndex;
 
 		switch (message.type) {
 			case 'begin':
-				onBeginMessage(sessionId, messageId, replyToMessageId, retryOfMessageId, nodeId, runIndex);
+				onBeginMessage(
+					sessionId,
+					model,
+					messageId,
+					replyToMessageId,
+					retryOfMessageId,
+					nodeId,
+					runIndex,
+				);
+				onBegin();
 				break;
 			case 'item':
 				onChunk(sessionId, messageId, message.content ?? '', nodeId, runIndex);
 				break;
 			case 'end':
-				onEndMessage(messageId, nodeId, runIndex);
+				onEndMessage(sessionId, model, replyToMessageId, messageId, nodeId, runIndex);
 				break;
 			case 'error':
-				onChunk(
+				onEndMessage(
 					sessionId,
+					model,
+					replyToMessageId,
 					messageId,
-					`Error: ${message.content ?? 'Unknown error'}`,
 					nodeId,
 					runIndex,
+					Error(message.content ?? 'Unknown error'),
 				);
-				onEndMessage(messageId, nodeId, runIndex);
 				break;
 		}
 	}
@@ -311,26 +356,78 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		await fetchSessions(); // update the conversation list
 	}
 
-	// eslint-disable-next-line @typescript-eslint/no-unused-vars
-	function onStreamError(_e: Error) {
+	function onStreamError(
+		sessionId: ChatSessionId,
+		model: ChatHubConversationModel,
+		replyId: ChatMessageId,
+		promptId: ChatMessageId,
+		error: Error,
+	) {
 		streamingMessageId.value = undefined;
+		lastError.value = { sessionId, model, replyId, promptId, error };
 	}
 
-	function sendMessage(
+	async function resendMessage(
+		prompt: ChatMessage,
+		replyId: string,
+		model: ChatHubConversationModel | null,
+		credentialsMap: CredentialsMap,
+	) {
+		const promptId = prompt.id;
+		const previousMessageId = prompt.previousMessageId;
+		const credentialsId = model?.provider ? credentialsMap[model.provider] : null;
+
+		if (!model || !credentialsId) {
+			lastError.value = {
+				sessionId: prompt.sessionId,
+				model,
+				promptId,
+				replyId,
+				error: createModelOrCredentialsMissingError(model),
+			};
+
+			return;
+		}
+
+		let resolve: () => void;
+		const promise = new Promise<void>((r) => (resolve = r));
+
+		sendMessageApi(
+			rootStore.restApiContext,
+			{
+				model,
+				messageId: promptId,
+				sessionId: prompt.sessionId,
+				replyId,
+				message: prompt.content,
+				credentials: createCredentials(model, credentialsId),
+				previousMessageId,
+			},
+			(chunk: StructuredChunk) =>
+				onStreamMessage(prompt.sessionId, model, chunk, replyId, promptId, null, resolve),
+			onStreamDone,
+			(error) => onStreamError(prompt.sessionId, model, replyId, promptId, error),
+		);
+
+		return await promise;
+	}
+
+	async function sendMessage(
 		sessionId: ChatSessionId,
 		message: string,
 		model: ChatHubConversationModel | null,
-		credentials: ChatHubSendMessageRequest['credentials'] | null,
+		credentialsMap: CredentialsMap,
 	) {
-		const messageId = uuidv4();
+		const promptId = uuidv4();
 		const replyId = uuidv4();
 		const conversation = ensureConversation(sessionId);
 		const previousMessageId = conversation.activeMessageChain.length
 			? conversation.activeMessageChain[conversation.activeMessageChain.length - 1]
 			: null;
+		const credentialsId = model?.provider ? credentialsMap[model.provider] : null;
 
 		addMessage(sessionId, {
-			id: messageId,
+			id: promptId,
 			sessionId,
 			type: 'human',
 			name: 'User',
@@ -351,63 +448,57 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 			alternatives: [],
 		});
 
-		if (!model || !credentials) {
-			addMessage(sessionId, {
-				id: replyId,
+		if (!model || !credentialsId) {
+			lastError.value = {
 				sessionId,
-				type: 'ai',
-				name: 'AI',
-				content: '**ERROR:** Select a model to start a conversation.',
-				provider: null,
-				model: null,
-				workflowId: null,
-				executionId: null,
-				state: 'active',
-				createdAt: new Date().toISOString(),
-				updatedAt: new Date().toISOString(),
-				previousMessageId: messageId,
-				turnId: null,
-				retryOfMessageId: null,
-				revisionOfMessageId: null,
-				runIndex: 0,
-				responses: [],
-				alternatives: [],
-			});
+				model,
+				promptId,
+				replyId,
+				error: createModelOrCredentialsMissingError(model),
+			};
+
 			return;
 		}
+
+		let resolve: () => void;
+		const promise = new Promise<void>((r) => (resolve = r));
 
 		sendMessageApi(
 			rootStore.restApiContext,
 			{
 				model,
-				messageId,
+				messageId: promptId,
 				sessionId,
 				replyId,
 				message,
-				credentials,
+				credentials: createCredentials(model, credentialsId),
 				previousMessageId,
 			},
-			(chunk: StructuredChunk) => onStreamMessage(sessionId, chunk, replyId, messageId, null),
+			(chunk: StructuredChunk) =>
+				onStreamMessage(sessionId, model, chunk, replyId, promptId, null, resolve),
 			onStreamDone,
-			onStreamError,
+			(error) => onStreamError(sessionId, model, replyId, promptId, error),
 		);
+
+		return await promise;
 	}
 
-	function editMessage(
+	async function editMessage(
 		sessionId: ChatSessionId,
 		editId: ChatMessageId,
 		message: string,
-		model: ChatHubConversationModel,
-		credentials: ChatHubSendMessageRequest['credentials'],
+		model: ChatHubConversationModel | null,
+		credentialsMap: CredentialsMap,
 	) {
-		const messageId = uuidv4();
+		const promptId = uuidv4();
 		const replyId = uuidv4();
 
 		const conversation = ensureConversation(sessionId);
 		const previousMessageId = conversation.messages[editId]?.previousMessageId ?? null;
+		const credentialsId = model?.provider ? credentialsMap[model.provider] : null;
 
 		addMessage(sessionId, {
-			id: messageId,
+			id: promptId,
 			sessionId,
 			type: 'human',
 			name: 'User',
@@ -428,36 +519,77 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 			alternatives: [],
 		});
 
+		if (!model || !credentialsId) {
+			lastError.value = {
+				sessionId,
+				model,
+				promptId,
+				replyId,
+				error: createModelOrCredentialsMissingError(model),
+			};
+
+			return;
+		}
+
+		let resolve: () => void;
+		const promise = new Promise<void>((r) => (resolve = r));
+
 		editMessageApi(
 			rootStore.restApiContext,
 			{
 				model,
-				messageId,
+				messageId: promptId,
 				sessionId,
 				replyId,
 				editId,
 				message,
-				credentials,
+				credentials: createCredentials(model, credentialsId),
 			},
-			(chunk: StructuredChunk) => onStreamMessage(sessionId, chunk, replyId, messageId, null),
+			(chunk: StructuredChunk) =>
+				onStreamMessage(sessionId, model, chunk, replyId, promptId, null, resolve),
 			onStreamDone,
-			onStreamError,
+			(error) => onStreamError(sessionId, model, replyId, promptId, error),
 		);
+
+		return await promise;
 	}
 
-	function regenerateMessage(
+	async function regenerateMessage(
 		sessionId: ChatSessionId,
 		retryId: ChatMessageId,
-		model: ChatHubConversationModel,
-		credentials: ChatHubSendMessageRequest['credentials'],
+		model: ChatHubConversationModel | null,
+		credentialsMap: CredentialsMap,
 	) {
 		const replyId = uuidv4();
 		const conversation = ensureConversation(sessionId);
 		const previousMessageId = conversation.messages[retryId]?.previousMessageId ?? null;
+		const credentialsId = model?.provider ? credentialsMap[model.provider] : null;
+
+		if (lastError.value?.replyId === retryId && !conversation.messages[retryId]) {
+			// Retrying a message that isn't sent out yet
+			const prompt = conversation.messages[lastError.value.promptId];
+
+			return await resendMessage(prompt, lastError.value.replyId, model, credentialsMap);
+		}
 
 		if (!previousMessageId) {
 			throw new Error('No previous message to base regeneration on');
 		}
+
+		if (!model || !credentialsId) {
+			lastError.value = {
+				sessionId,
+				model,
+				promptId: previousMessageId,
+				replyId,
+				error: createModelOrCredentialsMissingError(model),
+			};
+
+			return;
+		}
+
+		let resolve: () => void;
+		const promise = new Promise<void>((r) => (resolve = r));
 
 		regenerateMessageApi(
 			rootStore.restApiContext,
@@ -466,13 +598,15 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 				sessionId,
 				retryId,
 				replyId,
-				credentials,
+				credentials: createCredentials(model, credentialsId),
 			},
 			(chunk: StructuredChunk) =>
-				onStreamMessage(sessionId, chunk, replyId, previousMessageId, retryId),
+				onStreamMessage(sessionId, model, chunk, replyId, previousMessageId, retryId, resolve),
 			onStreamDone,
-			onStreamError,
+			(error) => onStreamError(sessionId, model, replyId, previousMessageId, error),
 		);
+
+		return await promise;
 	}
 
 	async function renameSession(sessionId: ChatSessionId, title: string) {
@@ -508,6 +642,7 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		loadingModels,
 		isResponding,
 		streamingMessageId,
+		lastError,
 		fetchChatModels,
 		sendMessage,
 		editMessage,

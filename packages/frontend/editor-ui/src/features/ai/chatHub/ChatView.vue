@@ -47,7 +47,6 @@ const inputRef = useTemplateRef('inputRef');
 const sessionId = computed<string>(() =>
 	typeof route.params.id === 'string' ? route.params.id : uuidv4(),
 );
-const isNewSession = computed(() => sessionId.value !== route.params.id);
 const scrollableRef = useTemplateRef('scrollable');
 const scrollContainerRef = computed(() => scrollableRef.value?.parentElement ?? null);
 const currentConversation = computed(() =>
@@ -117,6 +116,8 @@ const mergedCredentials = computed(() => ({
 
 const chatMessages = computed(() => chatStore.getActiveMessages(sessionId.value));
 const isNewChat = computed(() => route.name === CHAT_VIEW);
+const hasMessages = computed(() => chatMessages.value.length > 0);
+const showStarter = computed(() => !hasMessages.value && isNewChat.value);
 const inputPlaceholder = computed(() => {
 	if (!selectedModel.value) {
 		return 'Select a model';
@@ -151,18 +152,18 @@ watch(
 			return;
 		}
 
-		if (lastMessageId !== chatStore.streamingMessageId) {
+		if (lastMessageId !== chatStore.streamingMessageId && !chatStore.lastError?.promptId) {
 			scrollToBottom(chatStore.streamingMessageId !== undefined);
 			return;
 		}
 
-		const message = chatStore
-			.getActiveMessages(sessionId.value)
-			.find((message) => message.id === lastMessageId);
+		// Scroll to user's prompt when the message is being generated or there's an error
+		const scrollTo =
+			chatStore.lastError?.promptId ??
+			chatMessages.value.find((message) => message.id === lastMessageId)?.previousMessageId;
 
-		if (message?.previousMessageId) {
-			// Scroll to user's prompt when the message is being generated
-			scrollToMessage(message.previousMessageId);
+		if (scrollTo) {
+			scrollToMessage(scrollTo);
 		}
 	},
 	{ immediate: true, flush: 'post' },
@@ -184,7 +185,7 @@ watch(
 );
 
 watch(
-	[sessionId, isNewSession],
+	[sessionId, isNewChat],
 	async ([id, isNew]) => {
 		didSubmitInCurrentSession.value = false;
 
@@ -217,35 +218,27 @@ onMounted(async () => {
 	]);
 });
 
-function onSubmit(message: string) {
+async function onSubmit(message: string) {
 	if (!message.trim() || chatStore.isResponding) {
 		return;
 	}
 
-	const credentialsId = selectedModel.value
-		? mergedCredentials.value[selectedModel.value.provider]
-		: undefined;
-
 	didSubmitInCurrentSession.value = true;
 
-	chatStore.sendMessage(
+	await chatStore.sendMessage(
 		sessionId.value,
 		message,
 		selectedModel.value,
-		selectedModel.value && credentialsId
-			? {
-					[PROVIDER_CREDENTIAL_TYPE_MAP[selectedModel.value.provider]]: {
-						id: credentialsId,
-						name: '',
-					},
-				}
-			: null,
+		mergedCredentials.value,
 	);
+
+	if (chatStore.lastError) {
+		return;
+	}
 
 	inputRef.value?.setText('');
 
-	if (isNewSession.value) {
-		// TODO: this should not happen when submit fails
+	if (isNewChat.value) {
 		void router.push({ name: CHAT_CONVERSATION_VIEW, params: { id: sessionId.value } });
 	}
 }
@@ -262,47 +255,36 @@ function handleCancelEditMessage() {
 	editingMessageId.value = undefined;
 }
 
-function handleEditMessage(message: ChatHubMessageDto) {
-	if (chatStore.isResponding || message.type !== 'human' || !selectedModel.value) {
+async function handleEditMessage(message: ChatHubMessageDto) {
+	if (chatStore.isResponding || message.type !== 'human') {
 		return;
 	}
 
-	const credentialsId = mergedCredentials.value[selectedModel.value.provider];
+	const messageToEdit = message.revisionOfMessageId ?? message.id;
 
-	if (!credentialsId) {
-		return;
-	}
-
-	const mesasgeToEdit = message.revisionOfMessageId ?? message.id;
-
-	chatStore.editMessage(sessionId.value, mesasgeToEdit, message.content, selectedModel.value, {
-		[PROVIDER_CREDENTIAL_TYPE_MAP[selectedModel.value.provider]]: {
-			id: credentialsId,
-			name: '',
-		},
-	});
+	await chatStore.editMessage(
+		sessionId.value,
+		messageToEdit,
+		message.content,
+		selectedModel.value,
+		mergedCredentials.value,
+	);
 	editingMessageId.value = undefined;
 }
 
-function handleRegenerateMessage(message: ChatHubMessageDto) {
-	if (chatStore.isResponding || message.type !== 'ai' || !selectedModel.value) {
-		return;
-	}
-
-	const credentialsId = mergedCredentials.value[selectedModel.value.provider];
-
-	if (!credentialsId) {
+async function handleRegenerateMessage(message: ChatHubMessageDto) {
+	if (chatStore.isResponding || message.type !== 'ai') {
 		return;
 	}
 
 	const messageToRetry = message.retryOfMessageId ?? message.id;
 
-	chatStore.regenerateMessage(sessionId.value, messageToRetry, selectedModel.value, {
-		[PROVIDER_CREDENTIAL_TYPE_MAP[selectedModel.value.provider]]: {
-			id: credentialsId,
-			name: '',
-		},
-	});
+	await chatStore.regenerateMessage(
+		sessionId.value,
+		messageToRetry,
+		selectedModel.value,
+		mergedCredentials.value,
+	);
 }
 
 function handleSelectModel(selection: ChatHubConversationModel) {
@@ -323,7 +305,7 @@ function handleSwitchAlternative(messageId: string) {
 		:class="[
 			$style.component,
 			{
-				[$style.isNewChat]: isNewChat,
+				[$style.showStarter]: showStarter,
 				[$style.isMobileDevice]: isMobileDevice,
 			},
 		]"
@@ -344,7 +326,7 @@ function handleSwitchAlternative(messageId: string) {
 		>
 			<div :class="$style.scrollable" ref="scrollable">
 				<ChatStarter
-					v-if="isNewChat"
+					v-if="showStarter"
 					:class="$style.starter"
 					:is-mobile-device="isMobileDevice"
 					@select="onSuggestionClick"
@@ -429,7 +411,7 @@ function handleSwitchAlternative(messageId: string) {
 	justify-content: start;
 	gap: var(--spacing--2xl);
 
-	.isNewChat & {
+	.showStarter & {
 		justify-content: center;
 	}
 }
@@ -469,7 +451,7 @@ function handleSwitchAlternative(messageId: string) {
 	justify-content: center;
 
 	.isMobileDevice &,
-	.component:not(.isNewChat) & {
+	.component:not(.showStarter) & {
 		position: absolute;
 		bottom: 0;
 		left: 0;

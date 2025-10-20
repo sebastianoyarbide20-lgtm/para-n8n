@@ -4,6 +4,8 @@ import {
 	type ChatMessageId,
 	type ChatHubSessionDto,
 	type ChatHubConversationDto,
+	type ChatSessionId,
+	type ChatHubConversationModel,
 } from '@n8n/api-types';
 import { z } from 'zod';
 
@@ -81,4 +83,12 @@ export type CredentialsMap = z.infer<typeof credentialsMapSchema>;
 export interface GroupedConversations {
 	group: string;
 	sessions: ChatHubSessionDto[];
+}
+
+export interface ChatMessageGenerationError {
+	sessionId: ChatSessionId;
+	promptId: ChatMessageId;
+	replyId: ChatMessageId;
+	model: ChatHubConversationModel | null;
+	error: Error;
 }
