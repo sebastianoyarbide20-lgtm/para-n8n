@@ -23,6 +23,8 @@ import type {
 	ChatHubMessageDto,
 } from '@n8n/api-types';
 import type { StructuredChunk, CredentialsMap, ChatMessage, ChatConversation } from './chat.types';
+import { WorkflowOperationExecutor } from '@/features/ai/workflow-modifier/WorkflowOperationExecutor';
+import type { WorkflowOperation, OperationResult } from '@/features/ai/workflow-modifier/types';
 
 export const useChatStore = defineStore(CHAT_STORE, () => {
 	const rootStore = useRootStore();
@@ -30,6 +32,8 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 	const loadingModels = ref(false);
 	const streamingMessageId = ref<string>();
 	const sessions = ref<ChatHubSessionDto[]>([]);
+	const currentError = ref<string | null>(null);
+	const currentSessionId = ref<string | undefined>(undefined);
 
 	const isResponding = computed(() => streamingMessageId.value !== undefined);
 
@@ -312,6 +316,7 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	function onStreamError(_e: Error) {
 		streamingMessageId.value = undefined;
+		setError(_e.message || 'Failed to stream message');
 	}
 
 	function sendMessage(
@@ -320,6 +325,7 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		model: ChatHubConversationModel | null,
 		credentials: ChatHubSendMessageRequest['credentials'] | null,
 	) {
+		clearError(); // Clear any previous errors when sending a new message
 		const messageId = uuidv4();
 		const replyId = uuidv4();
 		const conversation = ensureConversation(sessionId);
@@ -493,6 +499,37 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		conversation.activeMessageChain = computeActiveChain(conversation.messages, messageId);
 	}
 
+	function setError(message: string) {
+		currentError.value = message;
+	}
+
+	function clearError() {
+		currentError.value = null;
+	}
+
+	function setCurrentSessionId(sessionId: string | undefined) {
+		currentSessionId.value = sessionId;
+	}
+
+	async function executeWorkflowOperations(
+		operations: WorkflowOperation[],
+	): Promise<OperationResult[]> {
+		const executor = new WorkflowOperationExecutor();
+		const results: OperationResult[] = [];
+
+		for (const operation of operations) {
+			const result = await executor.executeOperation(operation);
+			results.push(result);
+
+			if (!result.success) {
+				// Stop on first error
+				break;
+			}
+		}
+
+		return results;
+	}
+
 	return {
 		models,
 		sessions,
@@ -500,6 +537,8 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		loadingModels,
 		isResponding,
 		streamingMessageId,
+		currentError,
+		currentSessionId,
 		fetchChatModels,
 		sendMessage,
 		editMessage,
@@ -511,5 +550,9 @@ export const useChatStore = defineStore(CHAT_STORE, () => {
 		getConversation,
 		getActiveMessages,
 		switchAlternative,
+		setError,
+		clearError,
+		setCurrentSessionId,
+		executeWorkflowOperations,
 	};
 });
